@@ -1,245 +1,233 @@
+"""
+dither_image.py
+---------------
+Image -> blue-noise-dithered laser bitmap.
+
+Pipeline (single grayscale channel, all at the final print resolution):
+  1. Load as grayscale (8- or 16-bit, Unicode-safe path handling).
+  2. Resize to the physical print size (longest edge in mm at target DPI).
+  3. One fused 4096-entry table maps each pixel through
+       white-point clamp (percentile) -> pre-gamma -> inverse tone response,
+     giving the digital value that prints at the wanted brightness.
+  4. Dot-gain pre-compensation: unsharp mask with the measured dot PSF
+     scaled to the target DPI (the same kernel the simulation uses).
+  5. Blue-noise threshold dither between `power_levels`.
+  6. White runout border.
+
+Output convention: 255 = paper white (laser off), 0 = full burn.
+"""
+from __future__ import annotations
+
+import os
+from typing import Optional, Sequence
+
 import cv2
 import numpy as np
-import pandas as pd
+from PIL import Image
+
+import lasercyano_cache as lcache
 import lasercyano_defaults
 
-def apply_dot_gain(image_path, kernel_path, source_dpi=1200, target_dpi=300):
-    # 1. Load the target image and the kernel
-    img = cv2.imread(image_path)
+_TONE_STEPS = 4096  # resolution of the fused tone table (12 bit)
+_RAW_EXTENSIONS = {".cr2", ".cr3", ".crw", ".nef", ".nrw", ".arw", ".srf", ".sr2", ".raf",
+                   ".orf", ".rw2", ".pef", ".dng", ".srw", ".3fr", ".iiq", ".x3f"}
+
+
+# ---------------------------------------------------------------------------
+# Loading / geometry
+# ---------------------------------------------------------------------------
+
+def load_gray_float(image_path: str) -> np.ndarray:
+    """Load an image as float32 grayscale in [0, 1].
+
+    Keeps 16-bit precision when the file has it and falls back to
+    imdecode for paths cv2.imread cannot open (non-ASCII on Windows).
+    """
+    flags = cv2.IMREAD_GRAYSCALE | cv2.IMREAD_ANYDEPTH
+    image_path = os.fspath(image_path) if image_path else ""
+    ext = os.path.splitext(image_path)[1].lower()
+    if ext in _RAW_EXTENSIONS:
+        raise ValueError(
+            f"Camera RAW files ({ext}) can't be read. Export the photo as 16-bit TIFF or PNG "
+            "(or JPEG) from your RAW converter first."
+        )
+    img = None
+    if image_path.isascii():
+        img = cv2.imread(image_path, flags)
+    if img is None and image_path and os.path.exists(image_path):
+        img = cv2.imdecode(np.fromfile(image_path, dtype=np.uint8), flags)
     if img is None:
-        raise FileNotFoundError("Target image not found.")
-    
-    scale_factor_in = source_dpi / target_dpi
-    img_newx =  int(round(img.shape[1] * scale_factor_in))
-    img_newy =  int(round(img.shape[0] * scale_factor_in))
-
-    img_scaled = cv2.resize(img, (img_newx, img_newy), interpolation=cv2.INTER_CUBIC)
-    
-    # Load the 1200dpi kernel we saved earlier
-    kernel_1200 = np.load(kernel_path)
-        
-    # 3. Apply the simulation
-    # To simulate ink spreading (dot gain), we convolve the image.
-    # filter2D handles multi-channel images (BGR) automatically.
-    simulated_img = cv2.filter2D(img_scaled, -1, kernel_1200)
-
-    simulated_img = cv2.resize(simulated_img,(int(round(img.shape[1])), int(round(img.shape[0]))), interpolation=cv2.INTER_AREA)
-    return img, simulated_img, kernel_1200
-
-def apply_cyanotype_correction(image_path, kernel_path, lut_csv_path, target_gamma=2.2, strength=1.0):
-    # 1. Load Image
-    img = cv2.imread(image_path)
-    if img is None: raise FileNotFoundError("Image not found")
-    img = img.astype(np.float32) / 255.0  # Work in 0.0-1.0 range for gamma
-
-    # 2. Step 1: Gamma Pre-Compensation
-    # If paper darkens with gamma 2.2, we lighten with 1/2.2
-    gamma_corrected = np.power(img, 1.0 / target_gamma)
-
-    # 3. Step 2: LUT Compensation (from your CSV)
-    # We load the CSV and find the inverse mapping
-    df = pd.read_csv(lut_csv_path).sort_values(by='Input')
-    
-    # Check if CSV is Density (0=White) or Brightness (255=White)
-    # If the end of the curve is lower than the start, it's Density. Flip it.
-    if df['Output'].iloc[-1] < df['Output'].iloc[0]:
-        df['Output'] = 255 - df['Output']
-
-    # Create the inverse LUT: "What digital value gives this paper output?"
-    all_vals = np.linspace(0, 1, 256)
-    # Interpolate using normalized 0-1 values
-    xp = df['Output'].values / 255.0
-    fp = df['Input'].values / 255.0
-    
-    # Generate the compensation curve
-    inv_lut_vals = np.interp(all_vals, xp, fp)
-    
-    # Apply LUT to the gamma-corrected image
-    # We use a simple interpolation to apply the curve to the float image
-    final_toned = np.interp(gamma_corrected, all_vals, inv_lut_vals)
-
-    # 4. Step 3: Spatial Deconvolution (Sharpening)
-    # Use your 1200dpi kernel to counteract physical bleeding
-    kernel_1200 = np.load(kernel_path)
-
-    scale_factor = 1200 / lasercyano_defaults.target_image_dpi
-    new_size = int(round(kernel_1200.shape[0] * scale_factor))
-    if new_size % 2 == 0: new_size += 1
-    
-    kernel_small = cv2.resize(kernel_1200, (new_size, new_size), interpolation=cv2.INTER_AREA)
-    kernel_small /= kernel_small.sum()
-
-    # High-pass sharpening logic
-    blurred = cv2.filter2D(final_toned, -1, kernel_small)
-    sharpened = final_toned + (final_toned - blurred) * strength
-    
-    # 5. Final Output
-    final_img = np.clip(sharpened * 255.0, 0, 255).astype(np.uint8)
-
-    return final_img
+        raise FileNotFoundError(f"Image not found or unreadable: {image_path}")
+    if img.dtype == np.uint8:
+        return img.astype(np.float32) * (1.0 / 255.0)
+    if img.dtype == np.uint16:
+        return img.astype(np.float32) * (1.0 / 65535.0)
+    return np.clip(img.astype(np.float32), 0.0, 1.0)
 
 
-import numpy as np
-import matplotlib.pyplot as plt
-from PIL import Image, ImageFilter, ImageOps
-import os
+def physical_size_px(shape_hw, longest_edge_mm: float, dpi: float):
+    """(width, height) in pixels so the longest edge is `longest_edge_mm` at `dpi`."""
+    h, w = shape_hw[:2]
+    target = (float(longest_edge_mm) / 25.4) * float(dpi)
+    scale = target / max(h, w)
+    return max(1, int(round(w * scale))), max(1, int(round(h * scale)))
 
-# ==========================================
-# 2. Helper Functions
-# ==========================================
 
-def load_and_normalize(img):
-    """Loads an image, converts to float, normalizes to 0-1."""
-    return np.array(img).astype(np.float32) / 255.0
+def resize_to_physical_dim(img, longest_edge_mm, dpi):
+    """Resize a numpy array or PIL image so its longest edge is
+    `longest_edge_mm` at `dpi`. Uses area averaging when shrinking and
+    bicubic/Lanczos when enlarging."""
+    if hasattr(img, "shape"):
+        new_w, new_h = physical_size_px(img.shape, longest_edge_mm, dpi)
+        shrinking = new_w * new_h < img.shape[0] * img.shape[1]
+        interp = cv2.INTER_AREA if shrinking else cv2.INTER_CUBIC
+        return cv2.resize(img, (new_w, new_h), interpolation=interp)
+    w, h = img.size
+    new_w, new_h = physical_size_px((h, w), longest_edge_mm, dpi)
+    return img.resize((new_w, new_h), resample=Image.LANCZOS)
 
-def rgb_to_grayscale_perceptual(img_rgb):
-    """
-    Converts RGB to Grayscale using Rec. 601 Luma coefficients.
-    L = 0.299*R + 0.587*G + 0.114*B
-    """
-    # img_rgb shape is (H, W, 3)
-    r = img_rgb[:, :, 0]
-    g = img_rgb[:, :, 1]
-    b = img_rgb[:, :, 2]
-    
-    gray = 0.299 * r + 0.587 * g + 0.114 * b
-    return gray
 
-def tile_noise(noise_texture, target_shape):
-    """
-    Tiles the noise texture to cover the target image shape.
-    target_shape: (Height, Width)
-    """
+def tile_noise(noise_texture: np.ndarray, target_shape) -> np.ndarray:
+    """Tile the noise texture to cover `target_shape` (H, W)."""
     th, tw = target_shape
     nh, nw = noise_texture.shape
-    
-    # Calculate how many times to repeat in Y and X
-    repeat_y = (th // nh) + 1
-    repeat_x = (tw // nw) + 1
-    
-    # Tile and crop to exact size
-    tiled = np.tile(noise_texture, (repeat_y, repeat_x))
-    return tiled[:th, :tw]
+    reps = ((th + nh - 1) // nh, (tw + nw - 1) // nw)
+    return np.ascontiguousarray(np.tile(noise_texture, reps)[:th, :tw])
 
-def resize_to_physical_dim(pil_img, longest_edge_mm, dpi):
-    target_pixels_max = int((longest_edge_mm / 25.4) * dpi)
-    
-    # FIX: Handle both PIL Images and NumPy Arrays
-    if hasattr(pil_img, 'shape'):  # It's a NumPy array
-        h, w = pil_img.shape[:2]   # shape is (Height, Width, Channels)
-        is_numpy = True
-    else:                          # It's a PIL Image
-        w, h = pil_img.size        # size is (Width, Height)
-        is_numpy = False
-        
-    # Calculate scale maintaining aspect ratio
-    if w > h:
-        scale = target_pixels_max / w
-    else:
-        scale = target_pixels_max / h
-        
-    new_w = int(w * scale)
-    new_h = int(h * scale)
 
-    # Perform resize
-    if is_numpy:
-        import cv2
-        # OpenCV uses (width, height) for resize, but input was array
-        return cv2.resize(pil_img, (new_w, new_h), interpolation=cv2.INTER_AREA)
-    else:
-        return pil_img.resize((new_w, new_h), resample=Image.LANCZOS)
+# ---------------------------------------------------------------------------
+# Tone
+# ---------------------------------------------------------------------------
 
-def scale_to_percentile_global(img_rgb, percentile=95):
-   
-    # Calculate the percentile value of the entire image
-    white_point = np.percentile(img_rgb, percentile)
-    
-    # Scale and clip
-    # Any pixel above the white_point becomes 255 (white)
-    rescaled = (img_rgb / white_point) * 255
-    rescaled = np.clip(rescaled, 0, 255).astype(np.uint8)
-    
-    return rescaled
+def _percentile_from_hist(q: np.ndarray, percentile: float, n_bins: int) -> float:
+    """Percentile of a quantized image (values 0..n_bins-1) as a fraction in [0, 1]."""
+    hist = cv2.calcHist([q], [0], None, [n_bins], [0, n_bins]).ravel()
+    cumsum = np.cumsum(hist, dtype=np.float64)
+    idx = int(np.searchsorted(cumsum, cumsum[-1] * float(percentile) / 100.0))
+    return min(idx, n_bins - 1) / (n_bins - 1)
 
-# ==========================================
-# 3. Main Logic
-# ==========================================
-def dither_image(INPUT_IMAGE_PATH, kernel_path, lut_path, source_dpi, target_dpi, 
-                            percentile, pre_adj_strength, pre_gamma, blue_noise_path, target_longest_edge
-                        ):
-    # A. Load Input Image
+
+def build_tone_table(lut_path: str, white_point: float, gamma: float,
+                     n_steps: int = _TONE_STEPS) -> np.ndarray:
+    """Fused table: input brightness index (0..n_steps-1) -> digital value in [0, 1].
+
+    brightness -> clamp to white point -> ^(1/gamma) -> inverse measured response.
+    gamma > 1 brightens the midtones (as before).
+    """
+    gamma = max(float(gamma), 0.05)
+    x = np.arange(n_steps, dtype=np.float64) / (n_steps - 1)
+    if white_point > 0:
+        x = np.clip(x / white_point, 0.0, 1.0)
+    target = np.power(x, 1.0 / gamma)
+    return lcache.inverse_tone(lut_path, target).astype(np.float32)
+
+
+# ---------------------------------------------------------------------------
+# Dither
+# ---------------------------------------------------------------------------
+
+def build_dither_luts(power_levels: Sequence[float]):
+    """Per-gray-level tables for multi-level blue-noise dithering.
+
+    Returns three uint8 LUTs of length 256 (lower level, upper - lower,
+    threshold). A pixel with gray g outputs
+        lower[g] + (upper[g] - lower[g]) if threshold[g] > noise else lower[g]
+    with noise uniform in 0..255, so the upper level is chosen with
+    probability threshold[g] / 256. Endpoints are exact: g = 0 is always
+    the lowest level and g = 255 always the highest (no stray dots in
+    paper white).
+
+    Levels are in output-gray space (1.0 -> 255 = paper white,
+    0.0 -> 0 = full burn).
+    """
+    pl = np.sort(np.asarray(power_levels, dtype=np.float64).ravel())
+    if pl.size < 2:
+        raise ValueError("power_levels needs at least 2 entries")
+    pl = np.clip(pl, 0.0, 1.0)
+    q = np.clip(np.rint(pl * 255.0), 0, 255).astype(np.int64)
+
+    t = np.arange(256, dtype=np.float64) / 255.0
+    idx = np.clip(np.searchsorted(pl, t, side="right") - 1, 0, pl.size - 2)
+    lo, hi = pl[idx], pl[idx + 1]
+    span = np.where(hi > lo, hi - lo, 1.0)
+    frac = np.clip((t - lo) / span, 0.0, 1.0)
+    thresh = np.rint(frac * 256.0).astype(np.int64)
+
+    lower = q[idx].copy()
+    diff = q[idx + 1] - q[idx]
+    full = thresh >= 256  # always the upper level
+    lower[full] = q[idx + 1][full]
+    diff[full] = 0
+    thresh[full] = 0
+
+    as_u8 = lambda a: np.ascontiguousarray(a.astype(np.uint8))
+    return as_u8(lower), as_u8(diff), as_u8(thresh)
+
+
+def blue_noise_dither(gray_u8: np.ndarray, noise_u8: np.ndarray, power_levels) -> np.ndarray:
+    """Threshold `gray_u8` against tiled blue noise. Returns uint8 output gray."""
+    lower_lut, diff_lut, thresh_lut = build_dither_luts(power_levels)
+    noise = tile_noise(noise_u8, gray_u8.shape)
+    mask = cv2.compare(cv2.LUT(gray_u8, thresh_lut), noise, cv2.CMP_GT)  # 0 / 255
+    step = cv2.bitwise_and(cv2.LUT(gray_u8, diff_lut), mask)
+    return cv2.add(cv2.LUT(gray_u8, lower_lut), step)
+
+
+# ---------------------------------------------------------------------------
+# Main entry point
+# ---------------------------------------------------------------------------
+
+def prepare_digital(INPUT_IMAGE_PATH, kernel_path, lut_path, source_dpi, target_dpi,
+                    percentile, pre_adj_strength, pre_gamma, target_longest_edge) -> np.ndarray:
+    """Steps 1-4: the continuous-tone uint8 image fed to the dither."""
+    gray = load_gray_float(INPUT_IMAGE_PATH)
+    new_w, new_h = physical_size_px(gray.shape, target_longest_edge, target_dpi)
+    interp = cv2.INTER_AREA if new_w * new_h < gray.size else cv2.INTER_CUBIC
+    gray = cv2.resize(gray, (new_w, new_h), interpolation=interp)
+
+    # Quantize once to 12 bits; that index drives both the white-point
+    # histogram and the fused tone table.
+    np.multiply(gray, _TONE_STEPS - 1, out=gray)
+    gray += 0.5
+    np.clip(gray, 0, _TONE_STEPS - 1, out=gray)
+    q = gray.astype(np.uint16)
+    white_point = _percentile_from_hist(q, percentile, _TONE_STEPS) if percentile < 100 else 1.0
+    table = build_tone_table(lut_path, white_point, pre_gamma)
+    digital = table[q]  # float32 in [0, 1]
+
+    strength = float(pre_adj_strength)
+    if strength > 0:
+        psf = lcache.get_psf_filter(kernel_path, target_dpi, source_dpi)
+        blurred = cv2.filter2D(digital, cv2.CV_32F, psf, borderType=cv2.BORDER_REFLECT)
+        # digital + (digital - blurred) * strength, scaled to 0-255 and
+        # saturated to uint8 in one pass.
+        return cv2.addWeighted(digital, (1.0 + strength) * 255.0, blurred, -strength * 255.0,
+                               0.0, dtype=cv2.CV_8U)
+    return cv2.convertScaleAbs(digital, alpha=255.0)
+
+
+def dither_image(INPUT_IMAGE_PATH, kernel_path, lut_path, source_dpi, target_dpi,
+                 percentile, pre_adj_strength, pre_gamma, blue_noise_path, target_longest_edge,
+                 power_levels: Optional[Sequence[float]] = None):
+    """Return the dithered laser bitmap as a PIL 'L' image.
+
+    `source_dpi` is the scan resolution of the dot-gain kernel (1200 for
+    the bundled kernel). `power_levels` defaults to
+    `lasercyano_defaults.power_levels`.
+    """
+    if power_levels is None:
+        power_levels = lasercyano_defaults.power_levels
+
     print(f"Loading image: {INPUT_IMAGE_PATH}")
-    img_rgb = apply_cyanotype_correction(
-    image_path=INPUT_IMAGE_PATH,
-    kernel_path=kernel_path,
-    lut_csv_path=lut_path,
-    target_gamma=pre_gamma, # Standard cyanotype contrast
-    strength=pre_adj_strength      # Adjust sharpening strength (0.0 to 1.5)
-)
-    img_rgb = load_and_normalize(img_rgb)
-    img_rgb = scale_to_percentile_global((img_rgb * 255).astype(np.uint8), percentile).astype(np.float32) / 255.0
-    img_rgb = resize_to_physical_dim(img_rgb, target_longest_edge, target_dpi)
-    
-    # B. Convert to Grayscale Perceptually
-    img_gray = rgb_to_grayscale_perceptual(img_rgb)
-    print(f"Image Size: {img_gray.shape}")
+    digital = prepare_digital(INPUT_IMAGE_PATH, kernel_path, lut_path, source_dpi, target_dpi,
+                              percentile, pre_adj_strength, pre_gamma, target_longest_edge)
+    print(f"Image Size: {digital.shape}")
 
-    # C. Load Blue Noise Texture
-    print(f"Loading noise: {blue_noise_path}")
-    # Load noise, convert to grayscale (L), normalize 0-1
-    noise_img = Image.open(blue_noise_path).convert('L')
-    noise_arr = np.array(noise_img).astype(np.float32) / 255.0
+    noise = lcache.get_blue_noise_u8(blue_noise_path)
+    out = blue_noise_dither(digital, noise, power_levels)
 
-    # D. Tile the Noise to match Image Size
-    noise_tiled = tile_noise(noise_arr, img_gray.shape)
-
-    # 2. Convert Image Brightness to Target Laser Power
-    # Assuming img_gray: 1.0 = White (Paper), 0.0 = Black (Ink)
-    # We invert this because for the laser: 0.0 = Off (Paper), 1.0 = On (Burn)
-    target_power = img_gray
-
-    # Ensure range is strictly 0-1
-    target_power = np.clip(target_power, 0.0, 1.0)
-
-    # 3. Find the Lower and Upper bounds for every pixel
-    # We find which interval of power_levels the current pixel falls into.
-    # np.searchsorted finds the insertion index to maintain order.
-    # We subtract 1 to get the index of the "step below".
-    idx = np.searchsorted(lasercyano_defaults.power_levels, target_power, side='right') - 1
-
-    # Clamp indices to ensure we don't go out of bounds
-    idx = np.clip(idx, 0, len(lasercyano_defaults.power_levels) - 2)
-
-    lower_step = lasercyano_defaults.power_levels[idx]
-    upper_step = lasercyano_defaults.power_levels[idx + 1]
-
-    # 4. Normalize the pixel value within its specific step interval
-    # Example: If pixel wants 0.7 power, it sits between 0.5 and 0.9.
-    # The normalized value (0.0 to 1.0) represents how close it is to the upper step.
-    step_range = upper_step - lower_step
-
-    # Handle case where step_range is 0 to avoid division by zero
-    step_range[step_range == 0] = 1.0 
-
-    normalized_val = (target_power - lower_step) / step_range
-
-    # 5. Apply the Blue Noise Threshold
-    # If the normalized value is higher than the noise, bump up to the upper step.
-    # Otherwise, stay at the lower step.
-    step_up_mask = normalized_val > noise_tiled
-
-    dithered_output = np.where(step_up_mask, upper_step, lower_step)
-
-    runout_px = int((lasercyano_defaults.runout_mm / 25.4) * target_dpi)
-
-    # Ensure the array is uint8 (0-255) or bool before converting
-    if isinstance(dithered_output, np.ndarray):
-        # If your dithered output is float (0.0-1.0), scale to 255
-        if dithered_output.max() <= 1.0:
-            dithered_output = (dithered_output * 255).astype(np.uint8)
-        
-        dithered_output = Image.fromarray(dithered_output.astype(np.uint8))
-
-    dithered_output = ImageOps.expand(dithered_output, border=runout_px, fill='white')
-   
-    return dithered_output
+    runout_px = int(round((lasercyano_defaults.runout_mm / 25.4) * float(target_dpi)))
+    if runout_px > 0:
+        out = cv2.copyMakeBorder(out, runout_px, runout_px, runout_px, runout_px,
+                                 cv2.BORDER_CONSTANT, value=255)
+    return Image.fromarray(out)

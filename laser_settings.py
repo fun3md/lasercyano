@@ -7,13 +7,16 @@ import lasercyano_defaults
 # 2. CALCULATION FUNCTIONS
 # ==========================================
 
-def get_spot_size(z_mm):
+def get_spot_size(z_mm, base_spot_0mm=None, base_spot_2mm=None):
     """
     Linearly interpolates beam expansion based on TTS-55 optics.
     0mm = 0.08mm, 2mm = 0.18mm. Expansion rate ~0.05mm per mm depth.
+    Spot sizes default to lasercyano_defaults.
     """
-    slope = (lasercyano_defaults.base_spot_2mm - lasercyano_defaults.base_spot_0mm) / 2.0
-    return lasercyano_defaults.base_spot_0mm + (slope * abs(z_mm))
+    s0 = lasercyano_defaults.base_spot_0mm if base_spot_0mm is None else base_spot_0mm
+    s2 = lasercyano_defaults.base_spot_2mm if base_spot_2mm is None else base_spot_2mm
+    slope = (s2 - s0) / 2.0
+    return s0 + (slope * abs(z_mm))
 
 def get_optimal_interval(spot_size, overlap):
     """Calculates line interval to maintain overlap."""
@@ -22,27 +25,39 @@ def get_optimal_interval(spot_size, overlap):
 def get_dpi(interval_mm):
     return 25.4 / interval_mm
 
-def get_power_scaling(current_z):
+def get_power_scaling(current_z, ref_z=None, ref_power_min=None, ref_power_max=None,
+                      max_scale=None, overlap_target=None, base_spot_0mm=None, base_spot_2mm=None):
     """
     Scales power based on the change in line interval.
     If lines are tighter (higher DPI), we need LESS power per line to avoid charring.
     If lines are wider (lower DPI), we need MORE power to maintain darkness.
+
+    The reference powers are the known-good values measured at `ref_z`,
+    so the scaling is relative to the spot at `ref_z`. Unset arguments
+    default to lasercyano_defaults.
     """
-    ref_spot = get_spot_size(lasercyano_defaults.target_z)
-    curr_spot = get_spot_size(current_z)
-    
+    dflt = lasercyano_defaults
+    ref_z = dflt.ref_z if ref_z is None else ref_z
+    ref_power_min = dflt.ref_power_min if ref_power_min is None else ref_power_min
+    ref_power_max = dflt.ref_power_max if ref_power_max is None else ref_power_max
+    max_scale = dflt.max_scale if max_scale is None else max_scale
+    overlap_target = dflt.overlap_target if overlap_target is None else overlap_target
+
+    ref_spot = get_spot_size(ref_z, base_spot_0mm, base_spot_2mm)
+    curr_spot = get_spot_size(current_z, base_spot_0mm, base_spot_2mm)
+
     # Calculate intervals
-    ref_interval = get_optimal_interval(ref_spot, lasercyano_defaults.overlap_target)
-    curr_interval = get_optimal_interval(curr_spot, lasercyano_defaults.overlap_target)
-    
+    ref_interval = get_optimal_interval(ref_spot, overlap_target)
+    curr_interval = get_optimal_interval(curr_spot, overlap_target)
+
     # Power Scaling Factor: Ratio of intervals
     # Wider interval = Needs more power to cover the gap
     factor = curr_interval / ref_interval
-    
-    new_min = lasercyano_defaults.ref_power_min * factor
-    new_max = lasercyano_defaults.ref_power_max * factor
-    
-    return min(new_min, lasercyano_defaults.max_scale), min(new_max, lasercyano_defaults.max_scale)
+
+    new_min = ref_power_min * factor
+    new_max = ref_power_max * factor
+
+    return min(new_min, max_scale), min(new_max, max_scale)
 
 def check_pwm_overlap(speed_mm_min, freq_hz, spot_mm):
     speed_mm_sec = speed_mm_min / 60
